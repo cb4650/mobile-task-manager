@@ -3,6 +3,7 @@ import { Platform } from 'react-native';
 
 export const REMINDER_CHANNEL_ID = 'task-reminders';
 export const ALARM_CHANNEL_ID = 'task-alarms';
+export const LIVE_TASK_CHANNEL_ID = 'live-task-status';
 
 let initialized = false;
 let permissionCache: boolean | null = null;
@@ -12,6 +13,8 @@ Notifications.setNotificationHandler({
     shouldShowAlert: true,
     shouldPlaySound: true,
     shouldSetBadge: true,
+    shouldShowBanner: true,
+    shouldShowList: true,
   }),
 });
 
@@ -37,6 +40,16 @@ async function configureAndroidChannels() {
     enableVibrate: true,
     vibrationPattern: [0, 600, 400, 600, 400, 600],
   });
+
+  await Notifications.setNotificationChannelAsync(LIVE_TASK_CHANNEL_ID, {
+    name: 'Active task status',
+    importance: Notifications.AndroidImportance.HIGH,
+    lockscreenVisibility: Notifications.AndroidNotificationVisibility.PUBLIC,
+    sound: 'default',
+    enableVibrate: true,
+    vibrationPattern: [0, 250, 250, 250],
+    enableLights: true,
+  });
 }
 
 export async function ensureNotificationPermissions(): Promise<boolean> {
@@ -53,9 +66,11 @@ export async function ensureNotificationPermissions(): Promise<boolean> {
 
     if (!granted) {
       const requested = await Notifications.requestPermissionsAsync({
-        allowAlert: true,
-        allowSound: true,
-        allowBadge: true,
+        ios: {
+          allowAlert: true,
+          allowSound: true,
+          allowBadge: true,
+        },
       });
 
       granted =

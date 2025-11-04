@@ -15,9 +15,15 @@ export default function RootLayout() {
   const colorScheme = useColorScheme();
 
   useEffect(() => {
-    ensureNotificationPermissions().catch((error) => {
-      console.warn('Notification permission request failed', error);
-    });
+    const setupNotifications = async () => {
+      try {
+        await ensureNotificationPermissions();
+      } catch (error) {
+        console.warn('Notification permission request failed', error);
+      }
+    };
+
+    void setupNotifications();
   }, []);
 
   return (

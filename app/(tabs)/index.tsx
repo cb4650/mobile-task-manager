@@ -4,6 +4,7 @@ import DateTimePicker, {
   type DateTimePickerEvent,
 } from '@react-native-community/datetimepicker';
 import { useFocusEffect } from '@react-navigation/native';
+import * as Notifications from 'expo-notifications';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
@@ -21,6 +22,15 @@ import { LiveTaskNotification } from '@/components/live-task-notification';
 import { ThemedText } from '@/components/themed-text';
 import { ThemedView } from '@/components/themed-view';
 import { useThemeColor } from '@/hooks/use-theme-color';
+import {
+  cancelScheduledTaskNotification,
+  registerBackgroundTask,
+  scheduleTaskNotification,
+} from '@/lib/backgroundTasks';
+import {
+  ensureNotificationPermissions,
+  LIVE_TASK_CHANNEL_ID,
+} from '@/lib/notifications';
 import { cancelAllTaskAlerts, cancelTaskAlerts, scheduleTaskAlerts } from '@/lib/task-alerts';
 
 type AlertType = 'Notification' | 'Alarm';
@@ -46,6 +56,7 @@ type TaskDraft = {
 const STORAGE_KEY = 'schedule.tasks';
 const SETTINGS_STORAGE_KEY = 'settings.alertType';
 const FALLBACK_ALERT_TYPE: AlertType = 'Notification';
+const LIVE_NOTIFICATION_REQUEST_ID = 'live-task-status';
 
 const defaultTasks: Task[] = [
   {
@@ -279,6 +290,13 @@ function formatDurationClock(ms: number) {
   }
 
   return `${minutes}:${paddedSeconds}`;
+}
+
+function formatNotificationTime(value: Date) {
+  return value.toLocaleTimeString([], {
+    hour: 'numeric',
+    minute: '2-digit',
+  });
 }
 
 function computeLiveTaskState(tasks: Task[], reference: Date): LiveTaskState {
@@ -778,48 +796,42 @@ function TaskEditor({
               </View>
             </View>
           </KeyboardAvoidingView>
-        </View>
-      </Modal>
 
-      {Platform.OS === 'ios' && timePickerState ? (
-        <Modal
-          transparent
-          animationType="fade"
-          visible
-          onRequestClose={closeTimePicker}>
-          <View style={styles.pickerBackdrop}>
-            <View style={[styles.pickerCard, { backgroundColor: surface, borderColor: border }]}>
-              <ThemedText type="subtitle" style={styles.pickerTitle}>
-                {timePickerState.field === 'start' ? 'Start time' : 'End time'}
-              </ThemedText>
-              <DateTimePicker
-                value={timePickerState.value}
-                mode="time"
-                display="spinner"
-                onChange={handlePickerChange}
-                minuteInterval={5}
-                is24Hour={false}
-              />
-              <View style={styles.pickerActions}>
-                <TouchableOpacity
-                  onPress={closeTimePicker}
-                  style={[styles.secondaryButton, styles.pickerActionButton, { borderColor: border }]}>
-                  <ThemedText style={[styles.secondaryButtonLabel, { color: muted }]}>
-                    Cancel
-                  </ThemedText>
-                </TouchableOpacity>
-                <TouchableOpacity
-                  onPress={confirmTimePicker}
-                  style={[styles.primaryButton, styles.pickerActionButton, { backgroundColor: accent }]}>
-                  <ThemedText type="defaultSemiBold" style={styles.primaryButtonLabel}>
-                    Set
-                  </ThemedText>
-                </TouchableOpacity>
+          {Platform.OS === 'ios' && timePickerState ? (
+            <View style={styles.pickerBackdrop} pointerEvents="auto">
+              <View style={[styles.pickerCard, { backgroundColor: surface, borderColor: border }]}>
+                <ThemedText type="subtitle" style={styles.pickerTitle}>
+                  {timePickerState.field === 'start' ? 'Start time' : 'End time'}
+                </ThemedText>
+                <DateTimePicker
+                  value={timePickerState.value}
+                  mode="time"
+                  display="spinner"
+                  onChange={handlePickerChange}
+                  minuteInterval={5}
+                  is24Hour={false}
+                />
+                <View style={styles.pickerActions}>
+                  <TouchableOpacity
+                    onPress={closeTimePicker}
+                    style={[styles.secondaryButton, styles.pickerActionButton, { borderColor: border }]}>
+                    <ThemedText style={[styles.secondaryButtonLabel, { color: muted }]}>
+                      Cancel
+                    </ThemedText>
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    onPress={confirmTimePicker}
+                    style={[styles.primaryButton, styles.pickerActionButton, { backgroundColor: accent }]}>
+                    <ThemedText type="defaultSemiBold" style={styles.primaryButtonLabel}>
+                      Set
+                    </ThemedText>
+                  </TouchableOpacity>
+                </View>
               </View>
             </View>
-          </View>
-        </Modal>
-      ) : null}
+          ) : null}
+        </View>
+      </Modal>
     </>
   );
 }
@@ -997,6 +1009,9 @@ export default function ScheduleScreen() {
   const [defaultAlertType, setDefaultAlertType] = useState<AlertType>(FALLBACK_ALERT_TYPE);
   const [now, setNow] = useState(() => new Date());
   const scheduledTaskSignatures = useRef<Map<string, string>>(new Map());
+  const notificationSignatures = useRef<Map<string, string>>(new Map());
+  const backgroundRegisteredRef = useRef(false);
+  const liveNotificationSignatureRef = useRef<string | null>(null);
 
   useEffect(() => {
     const intervalId = setInterval(() => {
@@ -1064,6 +1079,29 @@ export default function ScheduleScreen() {
   }, []);
 
   useEffect(() => {
+    if (!isLoaded || backgroundRegisteredRef.current) {
+      return;
+    }
+
+    let isCancelled = false;
+
+    (async () => {
+      try {
+        await registerBackgroundTask();
+        if (!isCancelled) {
+          backgroundRegisteredRef.current = true;
+        }
+      } catch (error) {
+        console.warn('Failed to register background task after tasks loaded', error);
+      }
+    })();
+
+    return () => {
+      isCancelled = true;
+    };
+  }, [isLoaded]);
+
+  useEffect(() => {
     if (!isLoaded) {
       return;
     }
@@ -1105,9 +1143,45 @@ export default function ScheduleScreen() {
   }, [tasks, isLoaded]);
 
   useEffect(() => {
+    if (!isLoaded) {
+      return;
+    }
+
+    const nextSignatures = new Map<string, string>();
+
+    tasks.forEach((task) => {
+      if (!task.startTime || !task.endTime) {
+        return;
+      }
+
+      const signature = `${task.title}|${task.startTime}|${task.endTime}`;
+      nextSignatures.set(task.id, signature);
+
+      const previousSignature = notificationSignatures.current.get(task.id);
+      if (previousSignature !== signature) {
+        void scheduleTaskNotification({
+          id: task.id,
+          title: task.title,
+          startTime: task.startTime,
+          endTime: task.endTime,
+        });
+      }
+    });
+
+    notificationSignatures.current.forEach((_signature, taskId) => {
+      if (!nextSignatures.has(taskId)) {
+        void cancelScheduledTaskNotification(taskId);
+      }
+    });
+
+    notificationSignatures.current = nextSignatures;
+  }, [tasks, isLoaded]);
+
+  useEffect(() => {
     return () => {
       void cancelAllTaskAlerts();
       scheduledTaskSignatures.current.clear();
+      notificationSignatures.current.clear();
     };
   }, []);
 
@@ -1199,6 +1273,110 @@ export default function ScheduleScreen() {
   }, []);
 
   const liveTask = useMemo(() => computeLiveTaskState(tasks, now), [tasks, now]);
+  const activeTaskId = liveTask.status === 'active' ? liveTask.task.id : null;
+  const activeTaskTitle = liveTask.status === 'active' ? liveTask.task.title : null;
+  const activeWindowStartMs =
+    liveTask.status === 'active' ? liveTask.window.start.getTime() : null;
+  const activeWindowEndMs =
+    liveTask.status === 'active' ? liveTask.window.end.getTime() : null;
+  const liveNotificationMinuteTick =
+    liveTask.status === 'active' ? Math.floor(now.getTime() / 60000) : null;
+
+  useEffect(() => {
+    const clearLiveNotification = async () => {
+      try {
+        await Notifications.dismissNotificationAsync(LIVE_NOTIFICATION_REQUEST_ID);
+      } catch {
+        // ignore missing notifications
+      }
+
+      try {
+        await Notifications.cancelScheduledNotificationAsync(LIVE_NOTIFICATION_REQUEST_ID);
+      } catch {
+        // ignore missing schedules
+      }
+    };
+
+    if (
+      !isLoaded ||
+      !activeTaskId ||
+      !activeTaskTitle ||
+      activeWindowStartMs === null ||
+      activeWindowEndMs === null ||
+      liveNotificationMinuteTick === null
+    ) {
+      if (liveNotificationSignatureRef.current) {
+        liveNotificationSignatureRef.current = null;
+        void clearLiveNotification();
+      }
+      return;
+    }
+
+    const signature = `${activeTaskId}|${activeWindowStartMs}|${activeWindowEndMs}|${liveNotificationMinuteTick}`;
+    if (liveNotificationSignatureRef.current === signature) {
+      return;
+    }
+    liveNotificationSignatureRef.current = signature;
+
+    void (async () => {
+      const granted = await ensureNotificationPermissions();
+      if (!granted) {
+        liveNotificationSignatureRef.current = null;
+        return;
+      }
+
+      const startLabel = formatNotificationTime(new Date(activeWindowStartMs));
+      const endLabel = formatNotificationTime(new Date(activeWindowEndMs));
+      const trimmedTitle = activeTaskTitle.trim() || 'Task';
+
+      try {
+        await Notifications.dismissNotificationAsync(LIVE_NOTIFICATION_REQUEST_ID);
+      } catch {
+        // ignore missing notifications
+      }
+
+      try {
+        await Notifications.cancelScheduledNotificationAsync(LIVE_NOTIFICATION_REQUEST_ID);
+      } catch {
+        // ignore missing schedules
+      }
+
+      try {
+        await Notifications.scheduleNotificationAsync({
+          identifier: LIVE_NOTIFICATION_REQUEST_ID,
+          content: {
+            title: `${trimmedTitle} (In Progress)`,
+            body: `${startLabel} - ${endLabel}`,
+            sound: 'default',
+            priority: Notifications.AndroidNotificationPriority.HIGH,
+            data: {
+              type: 'live-task',
+              taskId: activeTaskId,
+              startTime: startLabel,
+              endTime: endLabel,
+            },
+            sticky: Platform.OS === 'android',
+          },
+          trigger: {
+            type: Notifications.SchedulableTriggerInputTypes.TIME_INTERVAL,
+            seconds: 1,
+            repeats: false,
+            ...(Platform.OS === 'android' ? { channelId: LIVE_TASK_CHANNEL_ID } : {}),
+          },
+        });
+      } catch (error) {
+        liveNotificationSignatureRef.current = null;
+        console.warn('Failed to present live task notification', error);
+      }
+    })();
+  }, [
+    isLoaded,
+    activeTaskId,
+    activeTaskTitle,
+    activeWindowStartMs,
+    activeWindowEndMs,
+    liveNotificationMinuteTick,
+  ]);
 
   const todayLabel = useMemo(() => {
     const formatter = new Intl.DateTimeFormat('en', {
@@ -1501,6 +1679,7 @@ const styles = StyleSheet.create({
     backgroundColor: 'rgba(9, 14, 25, 0.35)',
     justifyContent: 'center',
     paddingHorizontal: 24,
+    position: 'relative',
   },
   modalWrapper: {
     flex: 1,
@@ -1630,7 +1809,7 @@ const styles = StyleSheet.create({
     fontSize: 16,
   },
   pickerBackdrop: {
-    flex: 1,
+    ...StyleSheet.absoluteFillObject,
     backgroundColor: 'rgba(9, 14, 25, 0.45)',
     justifyContent: 'center',
     paddingHorizontal: 32,

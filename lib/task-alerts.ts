@@ -1,6 +1,6 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as Notifications from 'expo-notifications';
-import type { NotificationContentInput, TimeIntervalTriggerInput } from 'expo-notifications';
+import type { DateTriggerInput, NotificationContentInput } from 'expo-notifications';
 import { Alert, Platform, Vibration } from 'react-native';
 
 import {
@@ -244,12 +244,11 @@ async function scheduleNotification(
   task: TaskAlertPayload,
   minutesBefore: number,
   toneId: AlarmToneId | null,
-  delayMs: number
+  triggerDate: Date
 ) {
-  const seconds = Math.max(1, Math.ceil(delayMs / 1000));
-  const trigger: TimeIntervalTriggerInput = {
-    seconds,
-    repeats: false,
+  const trigger: DateTriggerInput = {
+    type: Notifications.SchedulableTriggerInputTypes.DATE,
+    date: triggerDate.getTime(),
     ...(Platform.OS === 'android'
       ? {
           channelId: task.alertType === 'Alarm' ? ALARM_CHANNEL_ID : REMINDER_CHANNEL_ID,
@@ -291,7 +290,7 @@ export async function scheduleTaskAlerts(task: TaskAlertPayload): Promise<void> 
 
     if (hasNotificationPermission) {
       const toneForNotification = task.alertType === 'Alarm' ? await resolveAlarmToneId(task) : null;
-      await scheduleNotification(task, offset, toneForNotification, delay);
+      await scheduleNotification(task, offset, toneForNotification, target);
     }
 
     if (task.alertType === 'Alarm') {
